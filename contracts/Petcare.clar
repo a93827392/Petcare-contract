@@ -17,13 +17,23 @@
 (define-constant ERR_INVALID_RECORD_TYPE (err u110))
 (define-constant ERR_VETERINARIAN_NOT_AUTHORIZED (err u111))
 (define-constant ERR_INVALID_DATE (err u112))
+(define-constant ERR_EMERGENCY_NOT_FOUND (err u113))
+(define-constant ERR_EMERGENCY_ALREADY_ACTIVE (err u114))
+(define-constant ERR_EMERGENCY_NOT_ACTIVE (err u115))
+(define-constant ERR_NOT_EMERGENCY_CONTACT (err u116))
+(define-constant ERR_INVALID_CARE_DURATION (err u117))
+(define-constant ERR_CARE_SESSION_NOT_FOUND (err u118))
+(define-constant ERR_CARE_SESSION_EXPIRED (err u119))
 
 (define-data-var next-pet-id uint u1)
 (define-data-var next-claim-id uint u1)
 (define-data-var next-health-record-id uint u1)
+(define-data-var next-emergency-id uint u1)
+(define-data-var next-care-session-id uint u1)
 (define-data-var total-pool-funds uint u0)
 (define-data-var emergency-threshold uint u1000000)
 (define-data-var base-health-score uint u100)
+(define-data-var daily-care-rate uint u50000)
 
 (define-map pets
   { pet-id: uint }
@@ -88,6 +98,52 @@
 (define-map authorized-veterinarians
   { vet: principal }
   { authorized: bool, name: (string-ascii 100) }
+)
+
+(define-map emergency-contacts
+  { pet-id: uint }
+  {
+    primary-contact: principal,
+    secondary-contact: principal,
+    emergency-fund: uint,
+    instructions: (string-ascii 500),
+    contact-names: (string-ascii 200)
+  }
+)
+
+(define-map emergency-situations
+  { emergency-id: uint }
+  {
+    pet-id: uint,
+    owner: principal,
+    activated-by: principal,
+    activation-date: uint,
+    situation-type: (string-ascii 100),
+    description: (string-ascii 300),
+    status: (string-ascii 20),
+    resolution-date: uint
+  }
+)
+
+(define-map care-sessions
+  { session-id: uint }
+  {
+    emergency-id: uint,
+    pet-id: uint,
+    caregiver: principal,
+    start-date: uint,
+    planned-duration: uint,
+    actual-end-date: uint,
+    daily-rate: uint,
+    total-compensation: uint,
+    status: (string-ascii 20),
+    care-notes: (string-ascii 400)
+  }
+)
+
+(define-map emergency-fund-balances
+  { pet-id: uint }
+  { emergency-balance: uint }
 )
 
 (define-public (register-pet (name (string-ascii 50)) (species (string-ascii 20)) (age uint) (monthly-contribution uint))
@@ -448,6 +504,190 @@
   )
 )
 
+(define-public (setup-emergency-contacts (pet-id uint) (primary-contact principal) (secondary-contact principal) (initial-fund uint) (instructions (string-ascii 500)) (contact-names (string-ascii 200)))
+  (let
+    (
+      (pet-data (unwrap! (map-get? pets { pet-id: pet-id }) ERR_PET_NOT_FOUND))
+      (current-balance (default-to u0 (get balance (map-get? user-balances { user: tx-sender }))))
+    )
+    (asserts! (is-eq (get owner pet-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (get active pet-data) ERR_PET_NOT_FOUND)
+    (asserts! (>= current-balance initial-fund) ERR_INSUFFICIENT_FUNDS)
+    (asserts! (> initial-fund u0) ERR_INVALID_AMOUNT)
+    (map-set user-balances
+      { user: tx-sender }
+      { balance: (- current-balance initial-fund) }
+    )
+    (map-set emergency-contacts
+      { pet-id: pet-id }
+      {
+        primary-contact: primary-contact,
+        secondary-contact: secondary-contact,
+        emergency-fund: initial-fund,
+        instructions: instructions,
+        contact-names: contact-names
+      }
+    )
+    (map-set emergency-fund-balances
+      { pet-id: pet-id }
+      { emergency-balance: initial-fund }
+    )
+    (ok true)
+  )
+)
+
+(define-public (add-emergency-funds (pet-id uint) (amount uint))
+  (let
+    (
+      (pet-data (unwrap! (map-get? pets { pet-id: pet-id }) ERR_PET_NOT_FOUND))
+      (emergency-data (unwrap! (map-get? emergency-contacts { pet-id: pet-id }) ERR_EMERGENCY_NOT_FOUND))
+      (current-balance (default-to u0 (get balance (map-get? user-balances { user: tx-sender }))))
+      (current-emergency-balance (default-to u0 (get emergency-balance (map-get? emergency-fund-balances { pet-id: pet-id }))))
+    )
+    (asserts! (is-eq (get owner pet-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (>= current-balance amount) ERR_INSUFFICIENT_FUNDS)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (map-set user-balances
+      { user: tx-sender }
+      { balance: (- current-balance amount) }
+    )
+    (map-set emergency-fund-balances
+      { pet-id: pet-id }
+      { emergency-balance: (+ current-emergency-balance amount) }
+    )
+    (map-set emergency-contacts
+      { pet-id: pet-id }
+      (merge emergency-data { emergency-fund: (+ (get emergency-fund emergency-data) amount) })
+    )
+    (ok true)
+  )
+)
+
+(define-public (activate-emergency (pet-id uint) (situation-type (string-ascii 100)) (description (string-ascii 300)))
+  (let
+    (
+      (pet-data (unwrap! (map-get? pets { pet-id: pet-id }) ERR_PET_NOT_FOUND))
+      (emergency-data (unwrap! (map-get? emergency-contacts { pet-id: pet-id }) ERR_EMERGENCY_NOT_FOUND))
+      (emergency-id (var-get next-emergency-id))
+    )
+    (asserts! (or 
+      (is-eq tx-sender (get primary-contact emergency-data))
+      (is-eq tx-sender (get secondary-contact emergency-data))
+    ) ERR_NOT_EMERGENCY_CONTACT)
+    (asserts! (get active pet-data) ERR_PET_NOT_FOUND)
+    (map-set emergency-situations
+      { emergency-id: emergency-id }
+      {
+        pet-id: pet-id,
+        owner: (get owner pet-data),
+        activated-by: tx-sender,
+        activation-date: stacks-block-height,
+        situation-type: situation-type,
+        description: description,
+        status: "active",
+        resolution-date: u0
+      }
+    )
+    (var-set next-emergency-id (+ emergency-id u1))
+    (ok emergency-id)
+  )
+)
+
+(define-public (start-care-session (emergency-id uint) (planned-duration uint) (care-notes (string-ascii 400)))
+  (let
+    (
+      (emergency-data (unwrap! (map-get? emergency-situations { emergency-id: emergency-id }) ERR_EMERGENCY_NOT_FOUND))
+      (pet-id (get pet-id emergency-data))
+      (emergency-contacts-data (unwrap! (map-get? emergency-contacts { pet-id: pet-id }) ERR_EMERGENCY_NOT_FOUND))
+      (session-id (var-get next-care-session-id))
+      (daily-rate (var-get daily-care-rate))
+    )
+    (asserts! (is-eq (get status emergency-data) "active") ERR_EMERGENCY_NOT_ACTIVE)
+    (asserts! (or 
+      (is-eq tx-sender (get primary-contact emergency-contacts-data))
+      (is-eq tx-sender (get secondary-contact emergency-contacts-data))
+    ) ERR_NOT_EMERGENCY_CONTACT)
+    (asserts! (and (> planned-duration u0) (<= planned-duration u30)) ERR_INVALID_CARE_DURATION)
+    (map-set care-sessions
+      { session-id: session-id }
+      {
+        emergency-id: emergency-id,
+        pet-id: pet-id,
+        caregiver: tx-sender,
+        start-date: stacks-block-height,
+        planned-duration: planned-duration,
+        actual-end-date: u0,
+        daily-rate: daily-rate,
+        total-compensation: u0,
+        status: "active",
+        care-notes: care-notes
+      }
+    )
+    (var-set next-care-session-id (+ session-id u1))
+    (ok session-id)
+  )
+)
+
+(define-public (end-care-session (session-id uint) (final-notes (string-ascii 400)))
+  (let
+    (
+      (session-data (unwrap! (map-get? care-sessions { session-id: session-id }) ERR_CARE_SESSION_NOT_FOUND))
+      (pet-id (get pet-id session-data))
+      (emergency-balance (default-to u0 (get emergency-balance (map-get? emergency-fund-balances { pet-id: pet-id }))))
+      (days-cared (- stacks-block-height (get start-date session-data)))
+      (compensation (* days-cared (get daily-rate session-data)))
+    )
+    (asserts! (is-eq tx-sender (get caregiver session-data)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status session-data) "active") ERR_CARE_SESSION_EXPIRED)
+    (asserts! (<= compensation emergency-balance) ERR_INSUFFICIENT_FUNDS)
+    (map-set care-sessions
+      { session-id: session-id }
+      (merge session-data { 
+        actual-end-date: stacks-block-height,
+        total-compensation: compensation,
+        status: "completed",
+        care-notes: final-notes
+      })
+    )
+    (map-set emergency-fund-balances
+      { pet-id: pet-id }
+      { emergency-balance: (- emergency-balance compensation) }
+    )
+    (try! (as-contract (stx-transfer? compensation tx-sender tx-sender)))
+    (ok compensation)
+  )
+)
+
+(define-public (resolve-emergency (emergency-id uint))
+  (let
+    (
+      (emergency-data (unwrap! (map-get? emergency-situations { emergency-id: emergency-id }) ERR_EMERGENCY_NOT_FOUND))
+      (pet-id (get pet-id emergency-data))
+      (emergency-contacts-data (unwrap! (map-get? emergency-contacts { pet-id: pet-id }) ERR_EMERGENCY_NOT_FOUND))
+    )
+    (asserts! (is-eq (get status emergency-data) "active") ERR_EMERGENCY_NOT_ACTIVE)
+    (asserts! (or 
+      (is-eq tx-sender (get owner emergency-data))
+      (is-eq tx-sender (get primary-contact emergency-contacts-data))
+      (is-eq tx-sender (get secondary-contact emergency-contacts-data))
+    ) ERR_NOT_EMERGENCY_CONTACT)
+    (map-set emergency-situations
+      { emergency-id: emergency-id }
+      (merge emergency-data { status: "resolved", resolution-date: stacks-block-height })
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-daily-care-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> new-rate u0) ERR_INVALID_AMOUNT)
+    (var-set daily-care-rate new-rate)
+    (ok true)
+  )
+)
+
 (define-read-only (get-pet-info (pet-id uint))
   (map-get? pets { pet-id: pet-id })
 )
@@ -537,3 +777,59 @@
     })
   )
 )
+
+(define-read-only (get-emergency-contacts (pet-id uint))
+  (map-get? emergency-contacts { pet-id: pet-id })
+)
+
+(define-read-only (get-emergency-situation (emergency-id uint))
+  (map-get? emergency-situations { emergency-id: emergency-id })
+)
+
+(define-read-only (get-care-session (session-id uint))
+  (map-get? care-sessions { session-id: session-id })
+)
+
+(define-read-only (get-emergency-fund-balance (pet-id uint))
+  (default-to u0 (get emergency-balance (map-get? emergency-fund-balances { pet-id: pet-id })))
+)
+
+(define-read-only (is-emergency-contact (pet-id uint) (contact principal))
+  (match (map-get? emergency-contacts { pet-id: pet-id })
+    contacts (or 
+      (is-eq contact (get primary-contact contacts))
+      (is-eq contact (get secondary-contact contacts))
+    )
+    false
+  )
+)
+
+(define-read-only (get-daily-care-rate)
+  (var-get daily-care-rate)
+)
+
+(define-read-only (calculate-care-compensation (session-id uint))
+  (match (map-get? care-sessions { session-id: session-id })
+    session-data
+    (let
+      (
+        (start-date (get start-date session-data))
+        (current-date stacks-block-height)
+        (daily-rate (get daily-rate session-data))
+        (days-elapsed (- current-date start-date))
+      )
+      (some (* days-elapsed daily-rate))
+    )
+    none
+  )
+)
+
+(define-read-only (get-emergency-system-stats)
+  {
+    total-emergencies: (- (var-get next-emergency-id) u1),
+    total-care-sessions: (- (var-get next-care-session-id) u1),
+    daily-care-rate: (var-get daily-care-rate)
+  }
+)
+
+
