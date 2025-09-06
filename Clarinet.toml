@@ -9,6 +9,14 @@ requirements = []
 path = 'contracts/Petcare.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.PetCommunity]
+path = 'contracts/PetCommunity.clar'
+clarity_version = 3
+epoch = 3.1
+[contracts.PetWellness]
+path = 'contracts/PetWellness.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
